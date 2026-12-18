@@ -626,7 +626,24 @@ const speech = {
   active: false, // is this reply being spoken?
   generation: 0, // bumps on stop, so late audio from an old reply is dropped
   playing: false,
+  player: new Audio(), // the one <audio> every sentence plays through
+  unlocked: false,
 };
+
+// iPhone/iPad Safari plays sound only from a player that was first started during a tap.
+// Spoken replies start later (after the answer streams in), so on the very first tap or key
+// press we play a tiny silent clip on the shared player - from then on it may speak freely.
+function unlockAudio() {
+  if (speech.unlocked) return;
+  speech.unlocked = true;
+  const silence = URL.createObjectURL(encodeWav([new Float32Array(1600)], 16000));
+  speech.player.src = silence;
+  speech.player.play()
+    .catch(() => { speech.unlocked = false; }) // try again on the next tap
+    .finally(() => URL.revokeObjectURL(silence));
+}
+["pointerdown", "touchend", "keydown"].forEach((type) =>
+  document.addEventListener(type, unlockAudio, { capture: true, passive: true }));
 
 function loadSpeechSettings() {
   try {
@@ -705,7 +722,10 @@ async function playSpeechQueue() {
     if (!state.busy) setStatus("speaking", "Speaking…");
     else renderLamps(els.status.dataset.state, els.statusText.textContent);
     await new Promise((resolve) => {
-      const audio = new Audio(url);
+      // One reused player: Safari on iPhone only lets a player that was started by a tap
+      // make sound later (see unlockAudio). A new Audio() per sentence stayed silent there.
+      const audio = speech.player;
+      audio.src = url;
       speech.audio = audio;
       audio.volume = speech.settings.volume;
       audio.onended = audio.onerror = () => { URL.revokeObjectURL(url); resolve(); };
