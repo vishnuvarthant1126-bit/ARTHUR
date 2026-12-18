@@ -451,7 +451,11 @@ const wake = {
   phase: "wake", // "wake": waiting for the phrase · "command": listening after "Yes?"
   noise: 0.005, inSpeech: false, preroll: [], clip: [], speechMs: 0, silenceMs: 0,
   checking: false, commandTimer: null,
+  heard: "", // the last clip that was NOT the wake word, shown in the status
 };
+// iPhone / iPad (also iPadOS, which reports itself as a Mac with a touch screen).
+const IS_APPLE_MOBILE = /iP(hone|ad|od)/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 async function toggleWakeMode() {
   if (wake.enabled) return stopWakeMode();
@@ -459,16 +463,32 @@ async function toggleWakeMode() {
     addError("Hands-free mode isn't supported in this browser. Try Chrome or Edge.");
     return;
   }
+  // The audio graph is created NOW, still inside the tap: iPhone Safari keeps an AudioContext
+  // created later (after the permission prompt) suspended, and then nothing is ever heard.
+  // Ask for 16 kHz (what Whisper uses) where that is reliable; on iPhone/iPad use the
+  // device's own rate - encodeWav converts it.
+  let ctx;
+  try { ctx = IS_APPLE_MOBILE ? new AudioContext() : new AudioContext({ sampleRate: 16000 }); }
+  catch { ctx = new AudioContext(); }
+  ctx.resume().catch(() => {});
   try {
     wake.stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
   } catch (error) {
+    ctx.close();
     micError(error);
     return;
   }
-  // Ask for 16 kHz (what Whisper uses); the browser resamples the mic for us.
-  try { wake.ctx = new AudioContext({ sampleRate: 16000 }); } catch { wake.ctx = new AudioContext(); }
+  wake.ctx = ctx;
+  // Safari pauses the audio graph when the page plays sound or goes to the background.
+  ctx.onstatechange = () => { if (wake.enabled) showWakeStatus(); };
+  // The iPhone can end the microphone stream (e.g. after a call or Siri): say so.
+  wake.stream.getAudioTracks().forEach((track) => track.addEventListener("ended", () => {
+    if (!wake.enabled) return;
+    stopWakeMode();
+    addError("The phone switched the microphone off. Tap the ear button to listen again.");
+  }));
   await wake.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_WORKLET], { type: "text/javascript" })));
   const source = wake.ctx.createMediaStreamSource(wake.stream);
   wake.node = new AudioWorkletNode(wake.ctx, "arthur-tap");
@@ -488,7 +508,7 @@ function stopWakeMode() {
   wake.node?.disconnect();
   wake.stream?.getTracks().forEach((t) => t.stop()); // mic indicator off
   wake.ctx?.close();
-  Object.assign(wake, { ctx: null, stream: null, node: null, inSpeech: false, clip: [], preroll: [] });
+  Object.assign(wake, { ctx: null, stream: null, node: null, inSpeech: false, clip: [], preroll: [], heard: "" });
   els.wake.setAttribute("aria-pressed", "false");
   renderLamps(els.status.dataset.state, els.statusText.textContent);
   if (!state.busy && !isSpeaking() && state.connected) setStatus("online", "Online");
@@ -504,9 +524,22 @@ function idleStatus() {
 
 function showWakeStatus() {
   if (!wake.enabled || state.busy || isSpeaking() || voice.recorder) return;
+  if (wake.ctx && wake.ctx.state !== "running") {
+    // Paused by the browser (iPhone: after playing sound, or in the background).
+    wake.ctx.resume().catch(() => {});
+    setStatus("waiting", "Tap anywhere to keep listening");
+    return;
+  }
   if (wake.phase === "command") setStatus("listening", "Listening…");
-  else setStatus("waiting", "Say “Hey Arthur”");
+  else setStatus("waiting", wake.heard ? `Heard “${wake.heard}” – say “Hey Arthur”` : "Say “Hey Arthur”");
 }
+
+// Any tap resumes listening that the browser paused (allowed only during a tap on iPhone).
+["pointerdown", "touchend"].forEach((type) => document.addEventListener(type, () => {
+  if (wake.enabled && wake.ctx && wake.ctx.state !== "running") {
+    wake.ctx.resume().then(showWakeStatus).catch(() => {});
+  }
+}, { capture: true, passive: true }));
 
 // Paused while ARTHUR answers or speaks, while push-to-talk records, or while a clip is checked.
 function wakePaused() {
@@ -564,7 +597,9 @@ async function handleClip(wav) {
     const res = await fetch("/voice/wake", { method: "POST", body: form });
     if (!res.ok) return;
     const result = await res.json();
-    if (!result.wake) return; // not for ARTHUR: ignore silently
+    // Show what was heard, so a misheard "Hey Arthur" is visible instead of silent.
+    wake.heard = result.wake ? "" : (result.heard || "").trim().slice(0, 60);
+    if (!result.wake) return; // not for ARTHUR
     if (result.command) {
       send(result.command, { fromVoice: true }); // "Hey Arthur, what's the weather?"
     } else {
@@ -599,7 +634,15 @@ function encodeWav(blocks, rate) {
   if (rate !== 16000) {
     const ratio = rate / 16000;
     const resampled = new Float32Array(Math.floor(samples.length / ratio));
-    for (let i = 0; i < resampled.length; i++) resampled[i] = samples[Math.floor(i * ratio)];
+    // Average each window instead of picking one sample: a simple low-pass filter, so a
+    // 48 kHz iPhone microphone doesn't fold high hiss into the speech (aliasing).
+    for (let i = 0; i < resampled.length; i++) {
+      const from = Math.floor(i * ratio);
+      const to = Math.max(from + 1, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      for (let j = from; j < to; j++) sum += samples[j];
+      resampled[i] = sum / (to - from);
+    }
     samples = resampled;
   }
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -740,6 +783,7 @@ async function playSpeechQueue() {
   speech.playing = false;
   renderLamps(els.status.dataset.state, els.statusText.textContent);
   speech.audio = null;
+  if (wake.ctx && wake.ctx.state !== "running") wake.ctx.resume().catch(() => {});
   if (!state.busy) idleStatus();
   refreshComposer();
 }
